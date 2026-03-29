@@ -1,0 +1,285 @@
+#include <iostream>
+#include <thread>
+#include <chrono>
+#include <csignal>
+#include <atomic>
+#include <mutex>
+#include <vector>
+#include <libcamera/libcamera.h>
+#include <sys/mman.h>
+#include <opencv2/opencv.hpp>
+#include <fcntl.h>
+#include <termios.h>
+#include <unistd.h>
+
+#include "utils/thread_safe_queue.h"
+#include "detector.h"
+#include "pid.h"
+
+using namespace libcamera;
+using namespace std::chrono_literals;
+
+// --- 全局变量 ---
+struct FrameData {
+    cv::Mat frame_rgb;
+    uint64_t timestamp;
+};
+
+std::atomic<bool> stop_flag(false);
+ThreadSafeQueue<FrameData> g_data_queue(5); // 队列深度设小一点，保证实时性
+
+// --- 串口控制类 (直接内嵌) ---
+class SerialPort {
+public:
+    int fd = -1;
+    bool open_port(const std::string& device) {
+        fd = open(device.c_str(), O_RDWR | O_NOCTTY | O_NDELAY);
+        if (fd == -1) return false;
+        fcntl(fd, F_SETFL, 0);
+        struct termios options;
+        tcgetattr(fd, &options);
+        cfsetispeed(&options, B115200);
+        cfsetospeed(&options, B115200);
+        options.c_cflag |= (CLOCAL | CREAD | CS8);
+        options.c_cflag &= ~(PARENB | CSTOPB | CSIZE);
+        tcsetattr(fd, TCSANOW, &options);
+        return true;
+    }
+    void send_command(int v1, int v2, int v3, int v4) {
+        if (fd == -1) return;
+        char buffer[64];
+        int len = snprintf(buffer, sizeof(buffer), "<%d,%d,%d,%d>\n", v1, v2, v3, v4);
+        write(fd, buffer, len);
+    }
+    void close_port() { if(fd != -1) close(fd); }
+};
+
+// --- 信号处理 ---
+void signal_handler(int signum) {
+    std::cout << "\n>>> Interrupt signal received." << std::endl;
+    stop_flag = true;
+}
+
+// --- 消费者线程 (算法与控制) ---
+void processing_worker() {
+    SerialPort serial;
+    if (!serial.open_port("/dev/ttyACM0")) {
+        std::cerr << "[Worker] Error: Cannot open serial port!" << std::endl;
+        // 也可以选择不退出，仅打印错误
+    }
+
+    // 初始化 PID (参数: kp, ki, kd, limit_out, limit_int)
+    // 根据你的实际电机响应调整这些参数
+    PIDController pid_x(2.5f, 0.0f, 0.8f, 2099.0f, 500.0f);
+    PIDController pid_y(2.5f, 0.0f, 0.8f, 2099.0f, 500.0f);
+
+    const int CENTER_X = 320; // 640/2
+    const int CENTER_Y = 240; // 480/2
+    const int DEAD_ZONE = 20; // 死区
+
+    auto last_time = std::chrono::high_resolution_clock::now();
+    cv::Mat bgr_frame;
+
+    std::cout << "[Worker] Thread started. Waiting for frames..." << std::endl;
+
+    while (!stop_flag) {
+        FrameData data;
+        // 使用 try_pop 避免阻塞，如果没有新图就继续循环或者稍微休眠
+        // 这里用 wait_and_pop 保证有图才处理
+        g_data_queue.wait_and_pop(data);
+        
+        if (data.frame_rgb.empty()) continue;
+
+        // 计算 dt
+        auto now = std::chrono::high_resolution_clock::now();
+        float dt = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_time).count() / 1000.0f;
+        last_time = now;
+        if (dt <= 0) dt = 0.001f;
+
+        // 格式转换 (RGB -> BGR for OpenCV)
+        // 这一步是必须的，OpenCV 默认是 BGR，但 libcamera 出来是 RGB
+        // 使用 cv::cvtColor 或者直接 copyTo (如果不需要转换)
+        // 注意：树莓派 libcamera 出来的 RGB888 其实就是 RGB 顺序
+        cv::cvtColor(data.frame_rgb, bgr_frame, cv::COLOR_RGB2BGR);
+
+        // 1. 识别
+        cv::Point2f target = detect_circle(bgr_frame);
+
+        int v1=0, v2=0, v3=0, v4=0;
+
+        // 2. 控制逻辑
+        if (target.x > 0 && target.y > 0) {
+            float error_x = target.x - CENTER_X;
+            float error_y = target.y - CENTER_Y;
+
+            // 死区
+            if (std::abs(error_x) < DEAD_ZONE) error_x = 0;
+            if (std::abs(error_y) < DEAD_ZONE) error_y = 0;
+            
+            if (error_x == 0 && error_y == 0) {
+                pid_x.reset(); pid_y.reset();
+            }
+
+            // PID 计算 (注意Y轴方向)
+            float speed_x = pid_x.update(error_x, dt);
+            float speed_y = pid_y.update(-error_y, dt); // Y轴通常反向
+
+            // 麦克纳姆轮解算
+            v1 = (int)(speed_y + speed_x);
+            v2 = (int)(speed_y - speed_x);
+            v3 = (int)(speed_y - speed_x);
+            v4 = (int)(speed_y + speed_x);
+            
+            // 简单的死区补偿(可选)
+            // ...
+
+            // 打印日志
+            // std::cout << "Target: " << target << " | PWM: " << v1 << std::endl;
+
+        } else {
+            // 丢失目标，停车并重置 PID
+            pid_x.reset(); pid_y.reset();
+        }
+
+        // 3. 发送串口
+        serial.send_command(v1, v2, v3, v4);
+
+        // 4. (可选) 显示调试窗口 - 生产环境建议注释掉
+        // cv::circle(bgr_frame, target, 10, cv::Scalar(0, 255, 0), 2);
+        // cv::imshow("Debug", bgr_frame);
+        // cv::waitKey(1);
+    }
+    serial.send_command(0,0,0,0); // 停车
+    serial.close_port();
+    std::cout << "[Worker] Thread stopped." << std::endl;
+}
+
+// --- Libcamera 辅助 ---
+std::unique_ptr<CameraManager> cm;
+std::shared_ptr<Camera> camera;
+std::unique_ptr<CameraConfiguration> config;
+std::unique_ptr<FrameBufferAllocator> allocator;
+std::vector<std::unique_ptr<Request>> requests;
+
+static void requestComplete(Request *request) {
+    if (request->status() == Request::RequestCancelled) return;
+
+    const std::map<const Stream *, FrameBuffer *> &buffers = request->buffers();
+    FrameBuffer *buffer = buffers.begin()->second;
+    const FrameBuffer::Plane &plane = buffer->planes()[0];
+    
+    // mmap 映射内存
+    void *data = mmap(NULL, plane.length, PROT_READ, MAP_SHARED, plane.fd.get(), 0);
+    
+    // 零拷贝构造 Mat (注意：这里直接用 RGB888)
+    // 这里的 Mat 只是对内存的引用，必须 clone 才能传给别的线程，否则 request reuse 后数据就变了
+    cv::Mat frame(480, 640, CV_8UC3, data);
+    
+    // 深拷贝 (必要！因为我们要立刻释放 buffer 给相机)
+    FrameData frame_data;
+    frame_data.frame_rgb = frame.clone();
+    frame_data.timestamp = request->metadata().get(controls::SensorTimestamp).value_or(0);
+    
+    munmap(data, plane.length);
+
+    // 推送队列
+    g_data_queue.push(std::move(frame_data));
+
+    // 重新排队
+    request->reuse(Request::ReuseBuffers);
+    camera->queueRequest(request);
+}
+
+int main() {
+    signal(SIGINT, signal_handler);
+
+    // 1. 初始化相机
+    cm = std::make_unique<CameraManager>();
+    cm->start();
+    if (cm->cameras().empty()) {
+        std::cerr << "No cameras found!" << std::endl;
+        return -1;
+    }
+    camera = cm->cameras()[0];
+    camera->acquire();
+
+    // 2. 配置相机 (640x480, RGB888)
+    config = camera->generateConfiguration({ StreamRole::Viewfinder });
+    config->at(0).pixelFormat = formats::RGB888;
+    config->at(0).size = Size(640, 480);
+    // V19.5 关键：设置 stride 对齐，防止花屏 (Libcamera 有时会给非标准步长)
+    // 这里依赖 validate 自动调整
+    config->validate();
+    camera->configure(config.get());
+
+    // 3. 分配缓冲区
+    allocator = std::make_unique<FrameBufferAllocator>(camera);
+    allocator->allocate(config->at(0).stream());
+
+    // 4. 创建请求
+    Stream *stream = config->at(0).stream();
+    for (const std::unique_ptr<FrameBuffer> &buffer : allocator->buffers(stream)) {
+        std::unique_ptr<Request> request = camera->createRequest();
+        request->addBuffer(stream, buffer.get());
+        requests.push_back(std::move(request));
+    }
+
+    // 5. 连接信号
+    camera->requestCompleted.connect(requestComplete);
+
+    // 6. 启动工作线程
+    std::thread worker(processing_worker);
+
+    // 7. 启动相机 (60 FPS + 手动曝光)
+    // 你的接球场景需要高帧率和低拖影
+    ControlList controls;
+    int64_t frame_time = 1000000 / 60; // 60 FPS
+    controls.set(controls::FrameDurationLimits, { frame_time, frame_time });
+    controls.set(controls::AeEnable, false); // 关闭自动曝光
+    controls.set(controls::ExposureTime, 2000); // 2ms 曝光 (防止运动模糊)
+    controls.set(controls::AnalogueGain, 2.0); // 稍微提高增益
+
+    camera->start(&controls);
+
+    // 队列请求
+    for (auto &req : requests) {
+        camera->queueRequest(req.get());
+    }
+
+    std::cout << ">>> Tracking started. Press Ctrl+C to stop." << std::endl;
+    // 主线程挂起
+    while (!stop_flag) {
+        std::this_thread::sleep_for(100ms);
+    }
+    std::cout << "Stopping camera..." << std::endl;
+
+    // 1. 停止采集
+    camera->stop();
+    
+    // 2. 断开回调 (防止停止过程中还有新数据尝试进入队列)
+    camera->requestCompleted.disconnect(requestComplete);
+
+    // 3. 唤醒工作线程 (关键步骤！)
+    // 推送一个空帧，让 worker 从 wait_and_pop 中苏醒过来
+    // worker 醒来后发现 stop_flag 为 true，就会退出循环
+    FrameData empty_frame; 
+    g_data_queue.push(empty_frame);
+
+    // 4. 等待工作线程安全退出
+    if (worker.joinable()) {
+        worker.join();
+    }
+
+    // 5. 清空请求队列 (释放 Buffer 引用，解决 DeviceEnumerator 报错的核心)
+    requests.clear();
+    
+    // 6. 释放分配器
+    allocator.reset(); 
+
+    // 7. 释放相机和管理器
+    camera->release();
+    cm->stop();
+
+    std::cout << "Clean exit." << std::endl;
+    return 0;
+}
